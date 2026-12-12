@@ -40,8 +40,11 @@ data class Media(
     val isVideo: Boolean,
     val name: String,
     val dateSec: Long,
-    val liveVideo: Uri? = null
+    val liveVideo: Uri? = null,
+    /** true = Motion Photo: klip video tertanam di dalam file JPEG itu sendiri. */
+    val embedded: Boolean = false
 ) {
+    val isLive get() = liveVideo != null || embedded
     fun uris(): List<Uri> = listOfNotNull(uri, liveVideo)
 }
 
@@ -154,7 +157,9 @@ class GalleryActivity : AppCompatActivity() {
             if (r.video) continue
             val clip = if (r.name.startsWith("LIVE_")) liveClips[baseName(r.name)] else null
             if (clip != null) pairedClips += clip.id
-            out += Media(r.uri, false, r.name, r.date, clip?.uri)
+            // LIVE_*.jpg tanpa klip terpisah = Motion Photo (video tertanam di dalam JPEG).
+            out += Media(r.uri, false, r.name, r.date, clip?.uri,
+                embedded = clip == null && r.name.startsWith("LIVE_"))
         }
         for (r in rows) {
             if (r.video && r.id !in pairedClips) out += Media(r.uri, true, r.name, r.date)
@@ -192,8 +197,8 @@ class GalleryActivity : AppCompatActivity() {
         b.gTitle.text = SimpleDateFormat("d MMM yyyy  HH:mm", Locale("id", "ID"))
             .format(Date(m.dateSec * 1000L))
         b.gCount.text = "${b.pager.currentItem + 1} / ${items.size}"
-        b.gLive.visibility = if (m.liveVideo != null) View.VISIBLE else View.INVISIBLE
-        b.gHint.text = if (m.liveVideo != null) "Tahan foto untuk memutar Live" else ""
+        b.gLive.visibility = if (m.isLive) View.VISIBLE else View.INVISIBLE
+        b.gHint.text = if (m.isLive) "Tahan foto untuk memutar Live" else ""
     }
 
     // ------------------------------------------------------------------ aksi
@@ -280,6 +285,7 @@ class GalleryActivity : AppCompatActivity() {
 
         inner class VH(val v: ItemMediaBinding) : RecyclerView.ViewHolder(v.root) {
             var bound: Media? = null
+            var pressing = false
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
@@ -308,6 +314,15 @@ class GalleryActivity : AppCompatActivity() {
             } else if (m.liveVideo != null) {
                 v.img.onLongPressStart = { playVideo(h, m.liveVideo, live = true) }
                 v.img.onLongPressEnd = { stopVideo(h) }
+            } else if (m.embedded) {
+                v.img.onLongPressStart = {
+                    h.pressing = true
+                    playEmbedded(h, m)
+                }
+                v.img.onLongPressEnd = {
+                    h.pressing = false
+                    stopVideo(h)
+                }
             }
 
             io.execute {
@@ -332,6 +347,19 @@ class GalleryActivity : AppCompatActivity() {
                 val big = max(info.size.width, info.size.height)
                 if (big > 2400) dec.setTargetSampleSize(ceil(big / 2400.0).toInt())
                 dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        }
+
+        /** Mengeluarkan klip dari dalam JPEG Motion Photo ke cache, lalu memutarnya. */
+        private fun playEmbedded(h: VH, m: Media) {
+            io.execute {
+                val f = java.io.File(cacheDir, "live_${m.uri.lastPathSegment}.mp4")
+                val ok = (f.exists() && f.length() > 0) || MotionPhoto.extract(contentResolver, m.uri, f)
+                main.post {
+                    if (!h.pressing || h.bound !== m) return@post
+                    if (ok) playVideo(h, Uri.fromFile(f), live = true)
+                    else toast("Foto ini tidak berisi klip Live")
+                }
             }
         }
 

@@ -45,7 +45,9 @@ import androidx.camera.core.Preview
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.PendingRecording
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
@@ -59,6 +61,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import com.kameraios.app.databinding.ActivityMainBinding
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -92,6 +95,12 @@ class MainActivity : AppCompatActivity() {
     private var countdownRunnable: Runnable? = null
     private var busy = false          // klip Live sedang direkam
     private var lastUri: Uri? = null
+
+    // Foto Live: klip direkam ke file sementara, lalu digabung ke JPEG jadi Motion Photo.
+    private var liveClip: File? = null
+    private var livePhoto: Uri? = null
+    private var liveRecDone = false
+    private var livePhotoDone = false
 
     private var zoomLiveData: LiveData<ZoomState>? = null
     private val zoomObserver = Observer<ZoomState> { onZoomChanged(it) }
@@ -735,7 +744,7 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ foto
 
-    private fun capturePhoto(name: String) {
+    private fun capturePhoto(name: String, onSaved: ((Uri) -> Unit)? = null, onFail: (() -> Unit)? = null) {
         val ic = imageCapture ?: return
         flashEffect()
         val values = ContentValues().apply {
@@ -749,11 +758,18 @@ class MainActivity : AppCompatActivity() {
         ic.takePicture(options, ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    output.savedUri?.let { setThumb(it) }
+                    val uri = output.savedUri
+                    if (uri != null) {
+                        setThumb(uri)
+                        onSaved?.invoke(uri)
+                    } else {
+                        onFail?.invoke()
+                    }
                 }
 
                 override fun onError(exc: ImageCaptureException) {
                     toast("Gagal menyimpan foto: ${exc.message}")
+                    onFail?.invoke()
                 }
             })
     }
@@ -769,8 +785,9 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ video & live
 
     /**
-     * "Live" di sini = foto + klip video pendek (~1,5 dtk) yang direkam tepat saat shutter
-     * ditekan, disimpan dengan nama yang sama (LIVE_xxx.jpg dan LIVE_xxx.mp4).
+     * "Live" = Motion Photo (format Google): satu file LIVE_xxx.jpg berisi foto + klip video
+     * ~1,5 dtk yang direkam tepat saat shutter ditekan. Klip direkam ke file sementara lalu
+     * digabung ke JPEG, sehingga Google Foto dan galeri yang mendukung format ini mengenalinya.
      */
     private fun captureLive() {
         if (videoCapture == null) {
@@ -780,9 +797,33 @@ class MainActivity : AppCompatActivity() {
         }
         val name = "LIVE_${stamp()}"
         busy = true
+        liveClip = null
+        livePhoto = null
+        liveRecDone = false
+        livePhotoDone = false
         startRecording(name, live = true)
-        capturePhoto(name)
+        capturePhoto(name,
+            onSaved = { livePhoto = it; livePhotoDone = true; tryMergeLive() },
+            onFail = { livePhoto = null; livePhotoDone = true; tryMergeLive() })
         main.postDelayed({ recording?.stop() }, 1500)
+    }
+
+    private fun tryMergeLive() {
+        if (!liveRecDone || !livePhotoDone) return
+        val photo = livePhoto
+        val clip = liveClip
+        livePhoto = null
+        liveClip = null
+        liveRecDone = false
+        livePhotoDone = false
+        io.execute {
+            val ok = photo != null && clip != null && MotionPhoto.merge(contentResolver, photo, clip)
+            clip?.delete()
+            main.post {
+                if (photo != null && !ok) toast("Klip Live gagal digabung, foto disimpan biasa")
+                if (photo != null) setThumb(photo)
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -793,16 +834,20 @@ class MainActivity : AppCompatActivity() {
             busy = false
             return
         }
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/KameraIOS")
+        val liveFile = File(cacheDir, "$name.mp4")
+        var pending: PendingRecording = if (live) {
+            vc.output.prepareRecording(this, FileOutputOptions.Builder(liveFile).build())
+        } else {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Movies/KameraIOS")
+            }
+            val options = MediaStoreOutputOptions.Builder(
+                contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(values).build()
+            vc.output.prepareRecording(this, options)
         }
-        val options = MediaStoreOutputOptions.Builder(
-            contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        ).setContentValues(values).build()
-
-        var pending = vc.output.prepareRecording(this, options)
         if (has(Manifest.permission.RECORD_AUDIO)) pending = pending.withAudioEnabled()
 
         recording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
@@ -822,6 +867,11 @@ class MainActivity : AppCompatActivity() {
                         toast("Rekaman gagal (kode ${event.error})")
                     } else if (!live) {
                         setThumb(event.outputResults.outputUri)
+                    }
+                    if (live) {
+                        liveClip = if (event.hasError()) null else liveFile
+                        liveRecDone = true
+                        tryMergeLive()
                     }
                 }
                 else -> Unit

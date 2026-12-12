@@ -20,9 +20,11 @@ Aplikasi kamera dengan tampilan ala kamera iOS.
 
 ## Soal "Live"
 
-Mode LIVE menyimpan **foto + klip video ~1,5 detik** yang direkam tepat setelah shutter
-ditekan, dengan nama sama (`LIVE_xxx.jpg` dan `LIVE_xxx.mp4`). Ini bukan Live Photo asli iOS:
-belum ada rekaman sebelum jepretan dan belum ditautkan jadi satu file Motion Photo.
+Mode LIVE menyimpan **satu file `LIVE_xxx.jpg` berformat Motion Photo (Google)**: foto + klip video
+~1,5 detik yang direkam tepat setelah shutter ditekan, ditanam di dalam JPEG dengan metadata XMP.
+Google Foto dan galeri lain yang mendukung format Motion Photo mengenalinya sebagai foto Live/Motion;
+galeri yang tidak mendukungnya menampilkannya sebagai foto biasa. Ini bukan Live Photo asli iOS
+(.HEIC + .MOV), dan belum ada rekaman *sebelum* jepretan.
 
 ## Cara mendapatkan APK (tanpa Android Studio)
 
