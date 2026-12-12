@@ -7,6 +7,7 @@ import android.util.AttributeSet
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.widget.ImageView
 import androidx.appcompat.widget.AppCompatImageView
 import kotlin.math.min
 
@@ -81,7 +82,7 @@ class ZoomImageView @JvmOverloads constructor(
         })
 
     init {
-        scaleType = ScaleType.MATRIX
+        scaleType = ImageView.ScaleType.MATRIX
     }
 
     override fun setImageBitmap(bm: Bitmap?) {
