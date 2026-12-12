@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Kamera iOS</string>
+    <string name="cd_flash">Flash</string>
+    <string name="cd_timer">Timer</string>
+    <string name="cd_grid">Grid</string>
+    <string name="cd_flip">Ganti kamera</string>
+    <string name="cd_shutter">Jepret</string>
+    <string name="cd_gallery">Buka hasil terakhir</string>
+</resources>
