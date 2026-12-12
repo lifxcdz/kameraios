@@ -5,29 +5,24 @@ Aplikasi kamera dengan tampilan ala kamera iOS.
 ## Fitur
 
 - Mode **VIDEO / FOTO / LIVE**: klik labelnya atau geser layar ke kiri/kanan
-- **Zoom**: chip lensa otomatis sesuai perangkat (**0.5 / 0.6** ultra-wide, 1, 2, 5), cubit untuk zoom, animasi halus. Ultra-wide dideteksi dari panjang fokus lensa; kalau perangkat menyediakannya sebagai kamera terpisah, chip akan berpindah lensa otomatis
+- **Zoom**: chip lensa (otomatis menyesuaikan perangkat, mis. 0.6 / 1 / 2 / 5), cubit untuk zoom, animasi halus
 - **Tap-to-focus** dengan kotak fokus kuning
 - **Flash** OFF / AUTO / ON (di video, ON = senter menyala terus)
 - **Timer** 3 dtk / 10 dtk dengan hitung mundur dan getaran
 - **Grid** 3x3
 - Ganti kamera depan/belakang
-- Rekam video (FHD) dengan penghitung waktu dan **stabilizer** (EIS bila didukung, kalau tidak OIS). Ada notifikasi singkat saat masuk mode VIDEO yang menyebut stabilizer apa yang aktif
-- Thumbnail hasil terakhir, ketuk untuk membuka
+- Rekam video (FHD) dengan penghitung waktu
+- Thumbnail hasil terakhir: ketuk untuk membuka **penampil di dalam app** (bukan Galeri HP): geser antar foto/video, cubit atau ketuk dua kali untuk zoom, ▶ untuk memutar video, tekan-tahan foto Live untuk memutar klipnya, Bagikan, Hapus
+- **Stabilizer video**: tombol STAB di mode VIDEO (menyalakan stabilisasi video/optik bawaan HP lewat Camera2)
+- **Zoom 0.5 / 0.6**: otomatis dari kamera logis HP (Android 11+) atau dari lensa ultra-wide terpisah; tekan-tahan chip zoom untuk melihat info lensa yang terdeteksi
 - Haptic feedback pada shutter, ganti mode, dan timer
 - Foto tersimpan di `Pictures/KameraIOS`, video di `Movies/KameraIOS`
 
-## Live Photo (asli, bukan palsu)
+## Soal "Live"
 
-Mode LIVE menghasilkan **satu file Motion Photo** (format Google/Android), bukan foto + video terpisah:
-
-- Selama mode LIVE aktif, kamera terus merekam ke buffer berputar ~4 detik (H.264).
-- Saat shutter ditekan, klip diambil **1,5 dtk sebelum** dan **1,5 dtk sesudah** jepretan.
-- Klip MP4 ditempel di akhir file JPEG lengkap dengan metadata XMP, disimpan sebagai
-  `LIVE_xxx.MP.jpg` di `Pictures/KameraIOS`. Google Foto dan galeri yang mendukung Motion Photo
-  menampilkannya sebagai foto yang bisa diputar.
-
-Catatan: belum ada suara di klip Live, dan galeri yang tidak mendukung Motion Photo hanya
-menampilkan fotonya. Kalau buffer belum siap (baru pindah ke mode LIVE), foto disimpan biasa.
+Mode LIVE menyimpan **foto + klip video ~1,5 detik** yang direkam tepat setelah shutter
+ditekan, dengan nama sama (`LIVE_xxx.jpg` dan `LIVE_xxx.mp4`). Ini bukan Live Photo asli iOS:
+belum ada rekaman sebelum jepretan dan belum ditautkan jadi satu file Motion Photo.
 
 ## Cara mendapatkan APK (tanpa Android Studio)
 
@@ -38,6 +33,11 @@ menampilkan fotonya. Kalau buffer belum siap (baru pindah ke mode LIVE), foto di
 ## Cara lain: Android Studio
 
 Buka folder ini di Android Studio (Koala atau lebih baru), tunggu sync, lalu Run.
+
+## Catatan
+
+- Tombol zoom 0.5/0.6 hanya muncul kalau HP punya lensa ultra-wide yang bisa dibuka aplikasi pihak ketiga. Beberapa HP menyembunyikan lensa itu dari aplikasi biasa.
+- Tombol STAB redup kalau HP tidak menyediakan stabilizer untuk kamera yang sedang dipakai. Stabilizer software buatan sendiri belum ada.
 
 ## Persyaratan
 

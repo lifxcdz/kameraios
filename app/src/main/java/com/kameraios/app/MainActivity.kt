@@ -5,12 +5,14 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.net.Uri
 import android.os.Bundle
@@ -33,21 +35,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
-import androidx.camera.core.CameraInfo
+import androidx.camera.core.CameraFilter
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.ExtendableBuilder
 import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
-import androidx.camera.core.UseCase
 import androidx.camera.core.ZoomState
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -64,7 +59,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.Observer
 import com.kameraios.app.databinding.ActivityMainBinding
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -87,9 +81,7 @@ class MainActivity : AppCompatActivity() {
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
-    private var imageAnalysis: ImageAnalysis? = null
     private var recording: Recording? = null
-    private val liveRecorder = LiveRecorder()
 
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var mode = Mode.PHOTO
@@ -106,16 +98,18 @@ class MainActivity : AppCompatActivity() {
     private var zoomStops: List<Float> = listOf(1f)
     private val zoomChips = mutableListOf<TextView>()
 
-    // Lensa ultra-wide (0.5 / 0.6). Kalau kamera belakang "logis" sudah bisa zoom-out
-    // (minZoomRatio < 1) dipakai zoom biasa; kalau ultra-wide terpisah, kita ganti lensa.
-    private var ultraChecked = false
-    private var ultraSelector: CameraSelector? = null
-    private var ultraLabel = 0.5f
-    private var useUltra = false
-    private var mainMinZoom = 1f
-    private var mainMaxZoom = 1f
-    private var lastZoomRatio = 1f        // rasio zoom asli CameraX pada lensa aktif
-    private var pendingZoom: Float? = null // dipasang setelah bind ulang
+    // Lensa ultra-wide (0.5x / 0.6x) dan stabilizer
+    private var mainId: String? = null
+    private var ultraId: String? = null
+    private var ultraRatio = 0.5f          // ukuran bidang pandang ultra-wide relatif ke kamera utama
+    private var useUltra = false           // true = sedang memakai lensa ultra-wide
+    private var logicalWide = false        // true = zoom < 1x tersedia lewat kamera logis bawaan HP
+    private var mainMax = 1f
+    private var pendingZoom = 1f
+    private var lensInfo = ""
+    private var stabOn = true
+    private var stabSupported = false
+    private var boundStab = false
 
     private val yellow by lazy { ContextCompat.getColor(this, R.color.ios_yellow) }
 
@@ -140,7 +134,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 imageCapture?.targetRotation = rotation
                 videoCapture?.targetRotation = rotation
-                imageAnalysis?.targetRotation = rotation
             }
         }
     }
@@ -159,6 +152,7 @@ class MainActivity : AppCompatActivity() {
         updateModeUi()
         updateFlashUi()
         updateTimerUi()
+        updateStabUi()
 
         if (has(Manifest.permission.CAMERA)) {
             startCamera()
@@ -173,6 +167,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         orientationListener.enable()
+        loadLastThumbnail()
     }
 
     override fun onPause() {
@@ -183,7 +178,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
-        liveRecorder.shutdown()
         io.shutdown()
         super.onDestroy()
     }
@@ -220,6 +214,17 @@ class MainActivity : AppCompatActivity() {
             timerSeconds = when (timerSeconds) { 0 -> 3; 3 -> 10; else -> 0 }
             updateTimerUi()
         }
+        b.btnStab.setOnClickListener {
+            haptic()
+            if (!stabSupported) {
+                toast("HP ini tidak menyediakan stabilizer untuk kamera ini")
+                return@setOnClickListener
+            }
+            if (recording != null || counting || busy) return@setOnClickListener
+            stabOn = !stabOn
+            updateStabUi()
+            if (wantStab() != boundStab) rebindFade()
+        }
         b.btnGrid.setOnClickListener {
             haptic()
             val on = b.gridOverlay.visibility != View.VISIBLE
@@ -235,7 +240,7 @@ class MainActivity : AppCompatActivity() {
             useUltra = false
             pendingZoom = 1f
             b.btnFlip.animate().rotationBy(180f).setDuration(300).start()
-            rebindWithFade()
+            rebindFade()
         }
         b.shutter.setOnClickListener { onShutter() }
         b.modeVideo.setOnClickListener { setMode(Mode.VIDEO) }
@@ -290,137 +295,174 @@ class MainActivity : AppCompatActivity() {
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             cameraProvider = future.get()
+            cameraProvider?.let { detectLenses(it) }
             bindCamera()
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun selectorFor(facing: Int) =
-        CameraSelector.Builder().requireLensFacing(facing).build()
+    /** Mencari lensa ultra-wide: kamera belakang dengan panjang fokus setara 35mm paling pendek. */
+    private fun detectLenses(provider: ProcessCameraProvider) {
+        mainId = null
+        ultraId = null
+        lensInfo = ""
+        runCatching {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val infos = provider.availableCameraInfos
+            val backInfos = CameraSelector.Builder()
+                .requireLensFacing(CameraSelector.LENS_FACING_BACK).build().filter(infos)
+            val eq = LinkedHashMap<String, Float>()
+            val sb = StringBuilder()
+            for (info in backInfos) {
+                val id = Camera2CameraInfo.from(info).cameraId
+                val ch = cm.getCameraCharacteristics(id)
+                val f = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.minOrNull() ?: continue
+                val size = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: continue
+                val diag = hypot(size.width, size.height)
+                if (diag <= 0f) continue
+                val e = f * 43.27f / diag
+                eq[id] = e
+                sb.append("Kamera ").append(id).append(": setara ").append(e.roundToInt()).append(" mm\n")
+            }
+            lensInfo = sb.toString()
+            val main = CameraSelector.DEFAULT_BACK_CAMERA.filter(infos).firstOrNull()
+                ?.let { Camera2CameraInfo.from(it).cameraId }
+            mainId = main
+            val mainEq = main?.let { eq[it] } ?: return@runCatching
+            val ultra = eq.filter { it.value < mainEq * 0.8f }.minByOrNull { it.value }
+            if (ultra != null) {
+                ultraId = ultra.key
+                ultraRatio = (((ultra.value / mainEq) * 10f).roundToInt() / 10f).coerceIn(0.3f, 0.9f)
+            }
+        }
+    }
 
-    private fun rebindWithFade() {
-        b.previewView.animate().cancel()
-        b.previewView.animate().alpha(0.15f).setDuration(100).withEndAction {
+    private fun buildSelector(): CameraSelector {
+        val sb = CameraSelector.Builder().requireLensFacing(lensFacing)
+        val target = ultraId
+        if (lensFacing == CameraSelector.LENS_FACING_BACK && useUltra && target != null) {
+            sb.addCameraFilter(CameraFilter { infos ->
+                infos.filter { runCatching { Camera2CameraInfo.from(it).cameraId }.getOrNull() == target }
+            })
+        }
+        return sb.build()
+    }
+
+    private fun idFor(provider: ProcessCameraProvider, sel: CameraSelector): String? =
+        runCatching {
+            sel.filter(provider.availableCameraInfos).firstOrNull()
+                ?.let { Camera2CameraInfo.from(it).cameraId }
+        }.getOrNull()
+
+    /** Mode stabilisasi yang tersedia di kamera ini: (video stabilization, optical stabilization). */
+    private fun stabModes(id: String?): Pair<Boolean, Boolean> {
+        if (id == null) return false to false
+        return runCatching {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val ch = cm.getCameraCharacteristics(id)
+            val v = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+            val o = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+            v to o
+        }.getOrDefault(false to false)
+    }
+
+    private fun wantStab() = stabOn && stabSupported && mode == Mode.VIDEO
+
+    private fun rebindFade() {
+        b.previewView.animate().alpha(0.15f).setDuration(120).withEndAction {
             bindCamera()
             b.previewView.animate().alpha(1f).setDuration(220).start()
         }.start()
     }
 
-    /**
-     * Pasang use case sesuai mode:
-     *  - FOTO  : Preview + ImageCapture
-     *  - LIVE  : Preview + ImageCapture + ImageAnalysis (buffer pra-jepret Live Photo)
-     *  - VIDEO : Preview + VideoCapture (dengan stabilizer)
-     * Dipisah per mode supaya kombinasi stream selalu didukung perangkat.
-     */
-    private fun bindCamera(allowStabilizer: Boolean = true) {
+    private fun bindCamera() {
         val provider = cameraProvider ?: return
 
-        if (!runCatching { provider.hasCamera(selectorFor(lensFacing)) }.getOrDefault(false)) {
+        if (lensFacing == CameraSelector.LENS_FACING_FRONT) useUltra = false
+        var selector = buildSelector()
+        if (!runCatching { provider.hasCamera(selector) }.getOrDefault(false) && useUltra) {
+            // Lensa ultra-wide ternyata tidak bisa dibuka: kembali ke kamera utama.
+            useUltra = false
+            ultraId = null
+            selector = buildSelector()
+        }
+        if (!runCatching { provider.hasCamera(selector) }.getOrDefault(false)) {
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK)
                 CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
-            if (!runCatching { provider.hasCamera(selectorFor(lensFacing)) }.getOrDefault(false)) {
+            useUltra = false
+            selector = buildSelector()
+            if (!runCatching { provider.hasCamera(selector) }.getOrDefault(false)) {
                 toast("Kamera tidak ditemukan")
                 return
             }
         }
-        if (lensFacing != CameraSelector.LENS_FACING_BACK) useUltra = false
-        detectUltraWide(provider)
 
-        val ultra = ultraSelector
-        val selector = if (useUltra && ultra != null && lensFacing == CameraSelector.LENS_FACING_BACK)
-            ultra else selectorFor(lensFacing)
-        val info = runCatching { selector.filter(provider.availableCameraInfos).firstOrNull() }
-            .getOrNull()
+        val camId = idFor(provider, selector)
+        val (hwStab, ois) = stabModes(camId)
+        stabSupported = hwStab || ois
+        val stab = wantStab()
 
-        val previewBuilder = Preview.Builder()
-        val cases = mutableListOf<UseCase>()
-        var ic: ImageCapture? = null
-        var vc: VideoCapture<Recorder>? = null
-        var ia: ImageAnalysis? = null
-        var stabNote: String? = null
-
-        when (mode) {
-            Mode.VIDEO -> {
-                val recorder = Recorder.Builder()
-                    .setQualitySelector(
-                        QualitySelector.from(
-                            Quality.FHD,
-                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-                        )
-                    )
-                    .build()
-                val vcb = VideoCapture.Builder(recorder)
-                if (allowStabilizer) stabNote = applyStabilizer(info, previewBuilder, vcb)
-                vc = vcb.build()
-                cases += vc
-            }
-            Mode.PHOTO, Mode.LIVE -> {
-                ic = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                    .build()
-                cases += ic
-                if (mode == Mode.LIVE) {
-                    // 4:3 supaya sama dengan foto; 1280x960 cukup tajam & ringan di-encode.
-                    val rs = ResolutionSelector.Builder()
-                        .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                        .setResolutionStrategy(
-                            ResolutionStrategy(
-                                Size(1280, 960),
-                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-                            )
-                        )
-                        .build()
-                    ia = ImageAnalysis.Builder()
-                        .setResolutionSelector(rs)
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .build()
-                        .also { a ->
-                            a.setAnalyzer(liveRecorder.executor) { img ->
-                                try {
-                                    liveRecorder.feed(img)
-                                } finally {
-                                    img.close()
-                                }
-                            }
-                        }
-                    cases += ia
-                }
+        val preview = Preview.Builder().build()
+            .also { it.setSurfaceProvider(b.previewView.surfaceProvider) }
+        val ic = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+        val recorder = Recorder.Builder()
+            .setQualitySelector(
+                QualitySelector.from(
+                    Quality.FHD,
+                    FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                )
+            )
+            .build()
+        val vb = VideoCapture.Builder(recorder)
+        if (stab) {
+            val ext = Camera2Interop.Extender(vb)
+            if (hwStab) {
+                ext.setCaptureRequestOption(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                )
+            } else {
+                ext.setCaptureRequestOption(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+                )
             }
         }
-        liveRecorder.stop()   // kosongkan buffer lama; encoder jalan lagi otomatis di mode LIVE
-
-        val preview = previewBuilder.build()
-            .also { it.setSurfaceProvider(b.previewView.surfaceProvider) }
+        val vc = vb.build()
 
         provider.unbindAll()
         zoomLiveData?.removeObserver(zoomObserver)
 
-        videoCapture = vc
-        imageCapture = ic
-        imageAnalysis = ia
-
         camera = try {
-            provider.bindToLifecycle(this, selector, preview, *cases.toTypedArray())
+            videoCapture = vc
+            provider.bindToLifecycle(this, selector, preview, ic, vc)
         } catch (e: Exception) {
-            if (allowStabilizer && mode == Mode.VIDEO) {
-                // Stabilizer ditolak perangkat: ulangi tanpa stabilizer.
-                bindCamera(allowStabilizer = false)
-                return
+            // Perangkat tidak mendukung 3 use case sekaligus: jalan tanpa video/Live.
+            videoCapture = null
+            try {
+                provider.bindToLifecycle(this, selector, preview, ic)
+            } catch (e2: Exception) {
+                toast("Gagal membuka kamera: ${e2.message}")
+                null
             }
-            toast("Gagal membuka kamera: ${e.message}")
-            null
         }
+        imageCapture = ic
+        boundStab = stab && videoCapture != null
+        updateStabUi()
 
         val cam = camera ?: return
         cam.cameraInfo.zoomState.value?.let { zs ->
-            if (!(useUltra)) {
-                mainMinZoom = zs.minZoomRatio
-                mainMaxZoom = zs.maxZoomRatio
+            if (!useUltra) {
+                logicalWide = lensFacing == CameraSelector.LENS_FACING_BACK && zs.minZoomRatio < 0.95f
+                mainMax = zs.maxZoomRatio
             }
-            val want = (pendingZoom ?: 1f).coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
-            pendingZoom = null
-            cam.cameraControl.setZoomRatio(want)
-            lastZoomRatio = want
+            val z = pendingZoom
+            pendingZoom = 1f
+            cam.cameraControl.setZoomRatio(z.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
             buildZoomChips(zs)
         }
         val liveData = cam.cameraInfo.zoomState
@@ -430,108 +472,6 @@ class MainActivity : AppCompatActivity() {
         b.btnFlash.visibility =
             if (cam.cameraInfo.hasFlashUnit()) View.VISIBLE else View.INVISIBLE
         applyFlash()
-
-        if (mode == Mode.VIDEO && allowStabilizer && stabNote != null) toast(stabNote)
-    }
-
-    // ------------------------------------------------------------------ stabilizer
-
-    /**
-     * Aktifkan stabilizer terbaik yang didukung perangkat, urutan:
-     * 1) stabilisasi video elektronik (EIS) di VideoCapture,
-     * 2) stabilisasi optik (OIS) lewat Camera2.
-     * Mengembalikan keterangan untuk toast.
-     */
-    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    private fun applyStabilizer(
-        info: CameraInfo?,
-        previewBuilder: Preview.Builder,
-        videoBuilder: VideoCapture.Builder<Recorder>
-    ): String {
-        if (info == null) return "Stabilizer tidak tersedia"
-
-        val eis = runCatching { Recorder.getVideoCapabilities(info).isStabilizationSupported }
-            .getOrDefault(false)
-        if (eis) {
-            videoBuilder.setVideoStabilizationEnabled(true)
-            return "Stabilizer video aktif"
-        }
-        val ois = runCatching {
-            Camera2CameraInfo.from(info)
-                .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-                ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
-        }.getOrDefault(false)
-        if (ois) {
-            enableOis(previewBuilder)
-            enableOis(videoBuilder)
-            return "Stabilizer optik aktif"
-        }
-        return "Perangkat ini tidak mendukung stabilizer video"
-    }
-
-    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    private fun <T> enableOis(builder: ExtendableBuilder<T>) {
-        Camera2Interop.Extender(builder).setCaptureRequestOption(
-            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-        )
-    }
-
-    // ------------------------------------------------------------------ ultra-wide 0.5 / 0.6
-
-    /**
-     * Cari kamera belakang yang lebih lebar dari kamera utama (ultra-wide) lewat panjang fokus
-     * setara 35mm. Label zoom dihitung dari rasionya, jadi otomatis 0.5 atau 0.6 sesuai perangkat.
-     */
-    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    private fun detectUltraWide(provider: ProcessCameraProvider) {
-        if (ultraChecked) return
-        ultraChecked = true
-        try {
-            val backInfos = provider.availableCameraInfos.filter {
-                Camera2CameraInfo.from(it)
-                    .getCameraCharacteristic(CameraCharacteristics.LENS_FACING) ==
-                    CameraCharacteristics.LENS_FACING_BACK
-            }
-            if (backInfos.size < 2) return
-            val mainInfo = CameraSelector.DEFAULT_BACK_CAMERA.filter(backInfos).firstOrNull()
-                ?: return
-            val mainEq = equivFocal(mainInfo) ?: return
-
-            var best: CameraInfo? = null
-            var bestRatio = 1f
-            for (cam in backInfos) {
-                val eq = equivFocal(cam) ?: continue
-                val ratio = eq / mainEq
-                if (ratio in 0.4f..0.75f && ratio < bestRatio) {
-                    best = cam
-                    bestRatio = ratio
-                }
-            }
-            val ultra = best ?: return
-            val id = Camera2CameraInfo.from(ultra).cameraId
-            ultraSelector = CameraSelector.Builder()
-                .requireLensFacing(CameraSelector.LENS_FACING_BACK)
-                .addCameraFilter { list ->
-                    list.filter { Camera2CameraInfo.from(it).cameraId == id }
-                }
-                .build()
-            ultraLabel = ((bestRatio * 10f).roundToInt() / 10f).coerceIn(0.4f, 0.7f)
-        } catch (e: Exception) {
-            ultraSelector = null
-        }
-    }
-
-    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
-    private fun equivFocal(info: CameraInfo): Float? {
-        val c2 = Camera2CameraInfo.from(info)
-        val focal = c2.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-            ?.minOrNull() ?: return null
-        val size = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-            ?: return null
-        val diag = hypot(size.width, size.height)
-        if (diag <= 0f) return null
-        return focal * 43.27f / diag
     }
 
     private fun focusAt(x: Float, y: Float) {
@@ -564,22 +504,18 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ zoom
 
-    /** Zoom yang ditampilkan ke pengguna (0.5 / 1 / 2 ...) dari rasio asli CameraX. */
-    private fun displayZoom(nativeRatio: Float): Float =
-        if (useUltra) nativeRatio * ultraLabel else nativeRatio
-
     private fun buildZoomChips(zs: ZoomState) {
+        val min = zs.minZoomRatio
+        val max = if (useUltra) mainMax else zs.maxZoomRatio
         val stops = mutableListOf<Float>()
-        val front = lensFacing != CameraSelector.LENS_FACING_BACK
-        val logicalWide = mainMinZoom < 0.95f
-        when {
-            front -> Unit
-            logicalWide -> stops += (mainMinZoom * 10f).roundToInt() / 10f  // 0.5 / 0.6 bawaan
-            ultraSelector != null -> stops += ultraLabel                    // lensa ultra-wide terpisah
+        if (!useUltra && logicalWide) {
+            stops += (min * 10f).roundToInt() / 10f          // 0.5 / 0.6 dari kamera logis bawaan HP
+        } else if (lensFacing == CameraSelector.LENS_FACING_BACK && ultraId != null) {
+            stops += ultraRatio                              // 0.5 / 0.6 dari lensa ultra-wide terpisah
         }
         stops += 1f
-        if (mainMaxZoom >= 2f) stops += 2f
-        if (mainMaxZoom >= 5f) stops += 5f
+        if (max >= 2f) stops += 2f
+        if (max >= 5f) stops += 5f
         zoomStops = stops
 
         b.zoomRow.removeAllViews()
@@ -597,7 +533,13 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(Color.WHITE)
                 setOnClickListener {
                     haptic()
-                    onZoomChipClicked(stop)
+                    onChipClick(stop)
+                }
+                // Tekan-tahan: tampilkan info lensa yang terdeteksi (untuk diagnosa).
+                setOnLongClickListener {
+                    haptic()
+                    showLensInfo()
+                    true
                 }
             }
             zoomChips += chip
@@ -606,29 +548,40 @@ class MainActivity : AppCompatActivity() {
         onZoomChanged(zs)
     }
 
-    private fun onZoomChipClicked(stop: Float) {
-        if (recording != null || busy) return
-        val wantUltra = stop < 0.95f && mainMinZoom >= 0.95f && ultraSelector != null
-        when {
-            wantUltra -> {
-                if (!useUltra) {
-                    useUltra = true
-                    pendingZoom = 1f
-                    rebindWithFade()
-                } else {
-                    animateZoomTo(1f)
-                }
-            }
-            useUltra -> {
-                useUltra = false
-                pendingZoom = stop
-                rebindWithFade()
-            }
-            else -> {
-                val zs = camera?.cameraInfo?.zoomState?.value ?: return
-                animateZoomTo(stop.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
-            }
+    private fun onChipClick(stop: Float) {
+        val zs = camera?.cameraInfo?.zoomState?.value ?: return
+        val ultraStop = !logicalWide && ultraId != null &&
+            lensFacing == CameraSelector.LENS_FACING_BACK && stop < 0.95f
+        if (useUltra) {
+            if (ultraStop) animateZoomTo(1f) else switchLens(false, stop)
+        } else {
+            if (ultraStop) switchLens(true, 1f)
+            else animateZoomTo(stop.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
         }
+    }
+
+    /** Pindah antara kamera utama dan lensa ultra-wide (butuh buka ulang kamera sebentar). */
+    private fun switchLens(ultra: Boolean, zoom: Float) {
+        if (recording != null || counting || busy) {
+            toast("Selesaikan rekaman dulu sebelum ganti lensa")
+            return
+        }
+        useUltra = ultra
+        pendingZoom = zoom
+        rebindFade()
+    }
+
+    private fun showLensInfo() {
+        val zs = camera?.cameraInfo?.zoomState?.value
+        val txt = buildString {
+            append(if (lensInfo.isBlank()) "Info lensa tidak terbaca\n" else lensInfo)
+            append("Ultra-wide terpisah: ").append(ultraId?.let { "kamera $it (~${fmt(ultraRatio)}x)" } ?: "tidak terdeteksi").append('\n')
+            append("Zoom bawaan min/max: ")
+                .append(zs?.let { fmt(it.minZoomRatio) + " / " + fmt(it.maxZoomRatio) } ?: "-").append('\n')
+            append("Stabilizer: ").append(if (stabSupported) "didukung" else "tidak didukung").append('\n')
+            append("Android ").append(android.os.Build.VERSION.SDK_INT)
+        }
+        Toast.makeText(this, txt, Toast.LENGTH_LONG).show()
     }
 
     private fun animateZoomTo(target: Float) {
@@ -641,9 +594,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onZoomChanged(state: ZoomState) {
-        lastZoomRatio = state.zoomRatio
         if (zoomChips.size != zoomStops.size) return
-        val r = displayZoom(state.zoomRatio)
+        // Pada lensa ultra-wide, zoom 1.0 di lensa itu = ultraRatio (mis. 0.5x) di tampilan.
+        val r = state.zoomRatio * (if (useUltra) ultraRatio else 1f)
         val active = zoomStops.indexOfLast { it <= r + 0.05f }.coerceAtLeast(0)
         zoomChips.forEachIndexed { i, chip ->
             if (i == active) {
@@ -681,6 +634,13 @@ class MainActivity : AppCompatActivity() {
         b.btnFlash.alpha = if (flash == Flash.OFF) 0.6f else 1f
     }
 
+    private fun updateStabUi() {
+        val on = stabOn && stabSupported
+        b.btnStab.setTextColor(if (on) yellow else Color.WHITE)
+        b.btnStab.alpha = if (!stabSupported) 0.35f else if (on) 1f else 0.7f
+        b.btnStab.visibility = if (mode == Mode.VIDEO) View.VISIBLE else View.GONE
+    }
+
     private fun updateTimerUi() {
         val c = if (timerSeconds > 0) yellow else Color.WHITE
         b.btnTimer.setTextColor(c)
@@ -699,8 +659,10 @@ class MainActivity : AppCompatActivity() {
         haptic(HapticFeedbackConstants.CLOCK_TICK)
         mode = m
         updateModeUi()
-        pendingZoom = lastZoomRatio   // pertahankan zoom saat use case diganti
-        rebindWithFade()
+        applyFlash()
+        updateStabUi()
+        // Stabilizer hanya aktif di mode VIDEO: buka ulang kamera kalau statusnya berubah.
+        if (wantStab() != boundStab) rebindFade()
     }
 
     private fun updateModeUi() {
@@ -734,7 +696,7 @@ class MainActivity : AppCompatActivity() {
         when (mode) {
             Mode.PHOTO -> capturePhoto("IMG_${stamp()}")
             Mode.LIVE -> captureLive()
-            Mode.VIDEO -> startRecording("VID_${stamp()}")
+            Mode.VIDEO -> startRecording("VID_${stamp()}", live = false)
         }
     }
 
@@ -807,127 +769,28 @@ class MainActivity : AppCompatActivity() {
     // ------------------------------------------------------------------ video & live
 
     /**
-     * Live Photo asli (Motion Photo): satu file JPEG berisi klip video ~3 detik, yaitu
-     * ~1,5 dtk SEBELUM dan ~1,5 dtk SESUDAH shutter ditekan. Klip pra-jepret diambil dari
-     * buffer berputar [LiveRecorder] yang terus merekam selama mode LIVE aktif.
+     * "Live" di sini = foto + klip video pendek (~1,5 dtk) yang direkam tepat saat shutter
+     * ditekan, disimpan dengan nama yang sama (LIVE_xxx.jpg dan LIVE_xxx.mp4).
      */
     private fun captureLive() {
-        val ic = imageCapture
-        if (ic == null || imageAnalysis == null || !liveRecorder.isReady()) {
-            toast("Live belum siap, disimpan sebagai foto biasa")
+        if (videoCapture == null) {
+            toast("Perangkat ini tidak mendukung Live, disimpan sebagai foto biasa")
             capturePhoto("IMG_${stamp()}")
             return
         }
-        busy = true
-        flashEffect()
-
         val name = "LIVE_${stamp()}"
-        val tmp = File.createTempFile("live_", ".jpg", cacheDir)
-        var photoDone = false
-        var photoOk = false
-        var clipDone = false
-        var clip: LiveClip? = null
-
-        fun finishIfReady() {
-            if (!photoDone || !clipDone) return
-            if (!photoOk) {
-                tmp.delete()
-                busy = false
-                toast("Gagal menyimpan foto Live")
-                return
-            }
-            saveLive(name, tmp, clip)
-        }
-
-        // Klip: ambil dari buffer (pra-jepret) lalu tunggu ~1,5 dtk pasca-jepret.
-        liveRecorder.requestCapture { c ->
-            main.post {
-                clip = c
-                clipDone = true
-                finishIfReady()
-            }
-        }
-
-        val options = ImageCapture.OutputFileOptions.Builder(tmp).build()
-        ic.takePicture(options, ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    photoOk = true
-                    photoDone = true
-                    finishIfReady()
-                }
-
-                override fun onError(exc: ImageCaptureException) {
-                    photoDone = true
-                    finishIfReady()
-                }
-            })
-    }
-
-    /** Gabungkan foto + klip jadi Motion Photo lalu simpan ke galeri (di thread IO). */
-    private fun saveLive(name: String, jpegFile: File, clip: LiveClip?) {
-        io.execute {
-            var uri: Uri? = null
-            var isLive = false
-            try {
-                val jpeg = jpegFile.readBytes()
-                var data = jpeg
-                if (clip != null) {
-                    val mp4 = File.createTempFile("live_", ".mp4", cacheDir)
-                    try {
-                        MotionPhotoWriter.muxClip(clip, mp4)
-                        data = MotionPhotoWriter.build(jpeg, mp4.readBytes(), clip.photoPtsUs)
-                        isLive = true
-                    } catch (e: Exception) {
-                        data = jpeg   // gagal bikin klip: simpan fotonya saja
-                    } finally {
-                        mp4.delete()
-                    }
-                }
-                uri = insertJpeg(if (isLive) "$name.MP.jpg" else "$name.jpg", data)
-            } catch (e: Exception) {
-                uri = null
-            } finally {
-                jpegFile.delete()
-            }
-            main.post {
-                busy = false
-                if (uri != null) {
-                    setThumb(uri)
-                    if (!isLive) toast("Klip Live gagal dibuat, disimpan sebagai foto biasa")
-                } else {
-                    toast("Gagal menyimpan foto Live")
-                }
-            }
-        }
-    }
-
-    private fun insertJpeg(displayName: String, data: ByteArray): Uri? {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/KameraIOS")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
-        }
-        val base = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val uri = contentResolver.insert(base, values) ?: return null
-        return try {
-            contentResolver.openOutputStream(uri)?.use { it.write(data) }
-                ?: throw IllegalStateException("stream null")
-            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            contentResolver.update(uri, done, null, null)
-            uri
-        } catch (e: Exception) {
-            contentResolver.delete(uri, null, null)
-            null
-        }
+        busy = true
+        startRecording(name, live = true)
+        capturePhoto(name)
+        main.postDelayed({ recording?.stop() }, 1500)
     }
 
     @SuppressLint("MissingPermission")
-    private fun startRecording(name: String) {
+    private fun startRecording(name: String, live: Boolean) {
         val vc = videoCapture
         if (vc == null) {
             toast("Video tidak didukung di kamera ini")
+            busy = false
             return
         }
         val values = ContentValues().apply {
@@ -944,18 +807,20 @@ class MainActivity : AppCompatActivity() {
 
         recording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
             when (event) {
-                is VideoRecordEvent.Start -> {
+                is VideoRecordEvent.Start -> if (!live) {
                     haptic(HapticFeedbackConstants.LONG_PRESS)
                     setRecordingUi(true)
                 }
-                is VideoRecordEvent.Status ->
+                is VideoRecordEvent.Status -> if (!live) {
                     updateRecordTime(event.recordingStats.recordedDurationNanos)
+                }
                 is VideoRecordEvent.Finalize -> {
                     recording = null
+                    busy = false
                     setRecordingUi(false)
                     if (event.hasError()) {
                         toast("Rekaman gagal (kode ${event.error})")
-                    } else {
+                    } else if (!live) {
                         setThumb(event.outputResults.outputUri)
                     }
                 }
@@ -1018,7 +883,13 @@ class MainActivity : AppCompatActivity() {
                     null
                 }
             }.maxByOrNull { it.second }
-            newest?.let { main.post { setThumb(it.first) } }
+            main.post {
+                if (newest != null) setThumb(newest.first)
+                else {
+                    lastUri = null
+                    b.thumb.setImageDrawable(null)
+                }
+            }
         }
     }
 
@@ -1028,15 +899,10 @@ class MainActivity : AppCompatActivity() {
             toast("Belum ada foto atau video")
             return
         }
-        try {
-            startActivity(
-                Intent(Intent.ACTION_VIEW)
-                    .setDataAndType(uri, contentResolver.getType(uri))
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            )
-        } catch (e: Exception) {
-            toast("Tidak ada aplikasi galeri untuk membuka file ini")
-        }
+        startActivity(
+            Intent(this, GalleryActivity::class.java)
+                .putExtra(GalleryActivity.EXTRA_URI, uri.toString())
+        )
     }
 
     // ------------------------------------------------------------------ util
