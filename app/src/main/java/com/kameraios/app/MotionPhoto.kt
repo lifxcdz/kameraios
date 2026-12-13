@@ -15,16 +15,18 @@ object MotionPhoto {
     private val XMP_HEADER = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.ISO_8859_1)
 
     /** Menggabungkan [clip] ke dalam JPEG di [photo] (ditimpa di tempat). */
-    fun merge(cr: ContentResolver, photo: Uri, clip: File, presentationUs: Long = 0L): Boolean =
-        try {
+    fun merge(cr: ContentResolver, photo: Uri, clip: File, presentationUs: Long = 0L): Boolean {
+        return try {
             val jpg = cr.openInputStream(photo)?.use { it.readBytes() } ?: return false
             val mp4 = clip.readBytes()
             val out = build(jpg, mp4, presentationUs) ?: return false
-            cr.openOutputStream(photo, "wt")?.use { it.write(out) } ?: return false
+            val output = cr.openOutputStream(photo, "wt") ?: return false
+            output.use { it.write(out) }
             true
         } catch (e: Exception) {
             false
         }
+    }
 
     fun build(jpg: ByteArray, mp4: ByteArray, presentationUs: Long): ByteArray? {
         if (jpg.size < 4 || jpg[0] != 0xFF.toByte() || jpg[1] != 0xD8.toByte() || mp4.isEmpty()) return null
@@ -86,18 +88,20 @@ object MotionPhoto {
      * Mengambil klip mp4 dari Motion Photo ke [dest]. Mengembalikan false kalau foto ini
      * tidak berisi video tertanam.
      */
-    fun extract(cr: ContentResolver, photo: Uri, dest: File): Boolean = try {
-        val data = cr.openInputStream(photo)?.use { it.readBytes() } ?: return false
-        val head = String(data, 0, minOf(data.size, 65536), Charsets.ISO_8859_1)
-        val len = Regex("""MicroVideoOffset="(\d+)"""").find(head)?.groupValues?.get(1)?.toIntOrNull()
-            ?: Regex("""Item:Mime="video/mp4"[^>]*Item:Length="(\d+)"""").find(head)
-                ?.groupValues?.get(1)?.toIntOrNull()
-        if (len == null || len <= 0 || len >= data.size) false
-        else {
-            dest.writeBytes(data.copyOfRange(data.size - len, data.size))
-            true
+    fun extract(cr: ContentResolver, photo: Uri, dest: File): Boolean {
+        return try {
+            val data = cr.openInputStream(photo)?.use { it.readBytes() } ?: return false
+            val head = String(data, 0, minOf(data.size, 65536), Charsets.ISO_8859_1)
+            val len = Regex("""MicroVideoOffset="(\d+)"""").find(head)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""Item:Mime="video/mp4"[^>]*Item:Length="(\d+)"""").find(head)
+                    ?.groupValues?.get(1)?.toIntOrNull()
+            if (len == null || len <= 0 || len >= data.size) false
+            else {
+                dest.writeBytes(data.copyOfRange(data.size - len, data.size))
+                true
+            }
+        } catch (e: Exception) {
+            false
         }
-    } catch (e: Exception) {
-        false
     }
 }
