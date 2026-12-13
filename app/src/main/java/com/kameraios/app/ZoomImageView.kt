@@ -8,22 +8,19 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.widget.ImageView
-import androidx.appcompat.widget.AppCompatImageView
 import kotlin.math.min
 
-/**
- * ImageView dengan cubit-untuk-zoom, geser saat diperbesar, ketuk dua kali untuk zoom,
- * ketuk sekali (onTap) dan tekan-tahan (onLongPressStart / onLongPressEnd, dipakai untuk Live).
+/** ImageView dengan pinch-to-zoom, geser saat diperbesar, double tap untuk zoom,
+ * tap biasa, dan long-press callback (misalnya untuk fitur Live Photo).
  */
 class ZoomImageView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
-) : AppCompatImageView(context, attrs) {
+) : ImageView(context, attrs) {
 
     var onTap: (() -> Unit)? = null
     var onLongPressStart: (() -> Unit)? = null
     var onLongPressEnd: (() -> Unit)? = null
-
     private val m = Matrix()
     private val v = FloatArray(9)
     private var base = 1f
@@ -82,7 +79,7 @@ class ZoomImageView @JvmOverloads constructor(
         })
 
     init {
-        scaleType = ImageView.ScaleType.MATRIX
+        scaleType = ScaleType.MATRIX
     }
 
     override fun setImageBitmap(bm: Bitmap?) {
@@ -112,7 +109,6 @@ class ZoomImageView @JvmOverloads constructor(
         imageMatrix = m
     }
 
-    /** Menjaga gambar tetap menutupi layar (atau di tengah kalau lebih kecil). */
     private fun fix() {
         val d = drawable ?: return
         m.getValues(v)
@@ -134,7 +130,6 @@ class ZoomImageView @JvmOverloads constructor(
             pressing = false
             onLongPressEnd?.invoke()
         }
-        // Saat diperbesar atau dicubit, jangan biarkan ViewPager mengambil gesturenya.
         parent?.requestDisallowInterceptTouchEvent(scale() > base * 1.01f || e.pointerCount > 1)
         return true
     }

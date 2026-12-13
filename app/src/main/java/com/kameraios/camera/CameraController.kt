@@ -225,7 +225,7 @@ class CameraController(private val context: Context) {
             applyFlash()
             cam.cameraInfo.exposureState.let { state ->
                 // Exposure compensation is applied only when supported by this camera.
-                val range = state.value?.exposureCompensationRange
+                val range = state.exposureCompensationRange
                 if (range != null) exposure = exposure.coerceIn(range.lower.toFloat(), range.upper.toFloat())
             }
             cam.cameraInfo.zoomState.removeObservers(o)
@@ -302,7 +302,7 @@ class CameraController(private val context: Context) {
 
     fun setExposure(value: Float) {
         exposure = value
-        val state = camera?.cameraInfo?.exposureState?.value ?: return
+        val state = camera?.cameraInfo?.exposureState ?: return
         val index = value.toInt().coerceIn(
             state.exposureCompensationRange.lower,
             state.exposureCompensationRange.upper,
