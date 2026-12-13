@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.os.SystemClock
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.Surface
 import android.view.animation.DecelerateInterpolator
@@ -54,6 +56,7 @@ enum class StabMode(val label: String) {
 }
 
 enum class CaptureMode { PHOTO, VIDEO }
+enum class FlashMode(val label: String) { OFF("Flash Off"), AUTO("Flash Auto"), ON("Flash On") }
 
 class CameraController(private val context: Context) {
 
@@ -76,6 +79,10 @@ class CameraController(private val context: Context) {
     private var recName = ""
     private var recZoom = 1f
 
+    // Ukuran area preview di layar (px) -> rasio capture mengikuti layar tiap HP
+    private var viewW = 9
+    private var viewH = 16
+
     // ---- state untuk UI ----
     var mode by mutableStateOf(CaptureMode.VIDEO); private set
     var stab by mutableStateOf(StabMode.PRO); private set
@@ -93,8 +100,25 @@ class CameraController(private val context: Context) {
     var message by mutableStateOf<String?>(null)
     var mediaVersion by mutableIntStateOf(0); private set
     var autoStabSupported by mutableStateOf(true); private set
+    var flashMode by mutableStateOf(FlashMode.AUTO); private set
+    var gridEnabled by mutableStateOf(false); private set
+    var exposure by mutableFloatStateOf(0f); private set
+    var timerSeconds by mutableIntStateOf(0); private set
+    var countdown by mutableIntStateOf(0); private set
+    private val timerHandler = Handler(Looper.getMainLooper())
 
     // ------------------------------------------------------------------ bind
+
+    fun setViewSize(w: Int, h: Int) {
+        if (w > 0 && h > 0) { viewW = w; viewH = h }
+    }
+
+    /** Dipanggil saat ukuran preview video berubah (mis. beda HP / rotasi) -> rasio rekam ikut layar. */
+    fun updateViewSize(w: Int, h: Int) {
+        if (w <= 0 || h <= 0 || (w == viewW && h == viewH)) return
+        viewW = w; viewH = h
+        if (!isRecording && provider != null && mode == CaptureMode.VIDEO) rebind()
+    }
 
     fun bind(owner: LifecycleOwner, view: PreviewView) {
         this.owner = owner
@@ -112,6 +136,7 @@ class CameraController(private val context: Context) {
     }
 
     fun release() {
+        timerHandler.removeCallbacksAndMessages(null)
         unbind()
         processor.release()
     }
@@ -138,7 +163,7 @@ class CameraController(private val context: Context) {
             if (focal != null && size != null && focal > 0f) {
                 // Video 9:16 dipotong dari sensor 4:3: sumbu vertikal (portrait) = sisi panjang sensor
                 tanHalfV = size.width / (2f * focal)
-                tanHalfH = tanHalfV * 9f / 16f
+                tanHalfH = tanHalfV * viewW.toFloat() / viewH.toFloat()
             }
             tsRealtime = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
                 CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
@@ -175,22 +200,34 @@ class CameraController(private val context: Context) {
             imageCapture = null
             val preview = previewB.build().also { it.setSurfaceProvider(view.surfaceProvider) }
             useCases.addUseCase(preview).addUseCase(vc)
-            useCases.setViewPort(ViewPort.Builder(Rational(9, 16), Surface.ROTATION_0).build())
+            useCases.setViewPort(ViewPort.Builder(Rational(viewW, viewH), Surface.ROTATION_0).build())
             targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE
         } else {
             val ic = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
             imageCapture = ic
+            imageCapture?.flashMode = when (flashMode) {
+                FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+                FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+                FlashMode.ON -> ImageCapture.FLASH_MODE_ON
+            }
             videoCapture = null
             val preview = previewB.build().also { it.setSurfaceProvider(view.surfaceProvider) }
             useCases.addUseCase(preview).addUseCase(ic)
             useCases.setViewPort(ViewPort.Builder(Rational(3, 4), Surface.ROTATION_0).build())
-            targets = CameraEffect.PREVIEW
+            targets = 0
         }
-        useCases.addEffect(CinematicEffect(processor, targets))
+        // Mode foto: preview langsung dari kamera (tanpa jalur GPU) supaya ringan
+        if (targets != 0) useCases.addEffect(CinematicEffect(processor, targets))
 
         try {
             val cam = p.bindToLifecycle(o, selector, useCases.build())
             camera = cam
+            applyFlash()
+            cam.cameraInfo.exposureState.let { state ->
+                // Exposure compensation is applied only when supported by this camera.
+                val range = state.value?.exposureCompensationRange
+                if (range != null) exposure = exposure.coerceIn(range.lower.toFloat(), range.upper.toFloat())
+            }
             cam.cameraInfo.zoomState.removeObservers(o)
             cam.cameraInfo.zoomState.observe(o) { zs ->
                 minZoom = zs.minZoomRatio
@@ -244,8 +281,44 @@ class CameraController(private val context: Context) {
         rebind()
     }
 
-    fun setZoom(r: Float) {
+    fun applyZoom(r: Float) {
         camera?.cameraControl?.setZoomRatio(r.coerceIn(minZoom, maxZoom))
+    }
+
+    fun cycleFlash() {
+        flashMode = when (flashMode) {
+            FlashMode.OFF -> FlashMode.AUTO
+            FlashMode.AUTO -> FlashMode.ON
+            FlashMode.ON -> FlashMode.OFF
+        }
+        applyFlash()
+    }
+
+    fun setGridEnabled(enabled: Boolean) { gridEnabled = enabled }
+
+    fun cycleTimer() {
+        timerSeconds = when (timerSeconds) { 0 -> 3; 3 -> 10; else -> 0 }
+    }
+
+    fun setExposure(value: Float) {
+        exposure = value
+        val state = camera?.cameraInfo?.exposureState?.value ?: return
+        val index = value.toInt().coerceIn(
+            state.exposureCompensationRange.lower,
+            state.exposureCompensationRange.upper,
+        )
+        camera?.cameraControl?.setExposureCompensationIndex(index)
+    }
+
+    private fun applyFlash() {
+        val cam = camera ?: return
+        imageCapture?.flashMode = when (flashMode) {
+            FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+            FlashMode.ON -> ImageCapture.FLASH_MODE_ON
+        }
+        // Torch is a continuous light for video; photo flash is controlled by ImageCapture.
+        cam.cameraControl.enableTorch(mode == CaptureMode.VIDEO && flashMode == FlashMode.ON)
     }
 
     fun tapFocus(x: Float, y: Float, w: Float, h: Float) {
@@ -283,6 +356,21 @@ class CameraController(private val context: Context) {
     // ------------------------------------------------------------------ foto
 
     fun takePhoto() {
+        if (countdown > 0) return
+        if (timerSeconds > 0) {
+            countdown = timerSeconds
+            val tick = object : Runnable {
+                override fun run() {
+                    countdown -= 1
+                    if (countdown > 0) timerHandler.postDelayed(this, 1000L)
+                    else capturePhotoNow()
+                }
+            }
+            timerHandler.postDelayed(tick, 1000L)
+        } else capturePhotoNow()
+    }
+
+    private fun capturePhotoNow() {
         val ic = imageCapture ?: return
         val name = "IMG_" + stamp()
         val cv = ContentValues().apply {
